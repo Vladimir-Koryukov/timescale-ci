@@ -1,0 +1,70 @@
+name: Проверка кода
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - run: dotnet restore Tests/Tests.csproj
+      - name: Анализаторы C#
+        run: |
+          dotnet build Tests/Tests.csproj -c Release --no-restore -p:AnalysisLevel=latest -p:ErrorLog=quality.sarif -warnaserror
+      - name: Code Quality
+        if: always()
+        run: |
+          if [ -f TimescaleWebApi/quality.sarif ]; then
+            echo '### Code Quality' >> "$GITHUB_STEP_SUMMARY"
+            jq -r '
+              .runs[].results[]? |
+              (.locations[0].resultFile // .locations[0].physicalLocation) as $loc |
+              select($loc.region.startLine != null) |
+              ($loc.uri // $loc.artifactLocation.uri | sub("^.*/TimescaleWebApi/";"TimescaleWebApi/")) as $file |
+              (if (.message | type) == "string" then .message else .message.text end) as $msg |
+              "::notice file=\($file),line=\($loc.region.startLine),title=\(.ruleId)::\($msg | gsub("%";"%25") | gsub("\n";"%0A") | gsub("\r";"%0D"))"
+            ' TimescaleWebApi/quality.sarif
+            jq -r '.runs[].results[]? | "- " + .ruleId + " " + (if (.message | type) == "string" then .message else .message.text end)' TimescaleWebApi/quality.sarif >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: code-quality
+          path: TimescaleWebApi/quality.sarif
+          if-no-files-found: error
+      - name: Unit-тесты
+        if: github.ref != 'refs/heads/master' && github.ref_type != 'tag'
+        run: dotnet test Tests/Tests.csproj -c Release --no-build --logger trx
+      - uses: actions/upload-artifact@v7
+        if: always() && github.ref != 'refs/heads/master' && github.ref_type != 'tag'
+        with:
+          name: tests
+          path: Tests/TestResults/*.trx
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - run: docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.24.3 git --redact /repo
+
+  sast:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: csharp
+          build-mode: none
+      - uses: github/codeql-action/analyze@v4

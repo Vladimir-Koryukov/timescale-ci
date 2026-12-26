@@ -1,0 +1,178 @@
+name: CI
+on:
+  push:
+    branches: ['**']
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [master]
+  schedule:
+    - cron: '15 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Окружение для проверки
+        type: choice
+        options: [dev, test, prod]
+        default: dev
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.paths.outputs.build }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - id: paths
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          build=true
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) from=$BASE ;;
+            push) from=$BEFORE ;;
+            *) from= ;;
+          esac
+          if [[ "$GITHUB_REF_TYPE" == branch && -n "$from" && "$from" != 0000000000000000000000000000000000000000 ]] &&
+             git cat-file -e "$from^{commit}" 2>/dev/null &&
+             git diff --quiet "$from" HEAD -- TimescaleWebApi Tests Dockerfile .dockerignore docker-compose.yml scripts .github/workflows; then
+            build=false
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pack.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Упаковать образ
+        id: pack
+        run: |
+          version=${GITHUB_SHA:0:12}
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            version=$GITHUB_REF_NAME
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "### TimescaleWebApi $version" >> "$GITHUB_STEP_SUMMARY"
+          docker build -t "timescale-api:$version" .
+          docker save "timescale-api:$version" | gzip > api.tar.gz
+          sha256sum api.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: api
+          path: |
+            api.tar.gz
+            SHA256SUMS
+          compression-level: 0
+          if-no-files-found: error
+
+  deploy:
+    needs: [build, checks]
+    if: github.event_name != 'pull_request' && (github.ref_type == 'tag' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/feature/') || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.target)
+          || github.ref_type == 'tag' && '["prod"]'
+          || github.ref == 'refs/heads/master' && '["dev","test"]'
+          || '["dev"]') }}
+    name: Проверка на VM / ${{ matrix.target }}
+    env:
+      APP_IMAGE: timescale-api:${{ needs.build.outputs.version }}
+      COMPOSE_PROJECT_NAME: timescale-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: api
+      - name: Запуск на временной VM
+        run: |
+          sha256sum -c SHA256SUMS
+          docker load -i api.tar.gz
+          password=$(openssl rand -hex 24)
+          echo "::add-mask::$password"
+          echo "DB_PASSWORD=$password" >> "$GITHUB_ENV"
+          case "${{ matrix.target }}" in
+            dev) echo APP_PORT=8081 ;;
+            test) echo APP_PORT=8082 ;;
+            prod) echo APP_PORT=8083 ;;
+          esac >> "$GITHUB_ENV"
+      - run: docker compose up -d --wait --no-build --wait-timeout 90
+      - name: Проверка CSV и базы
+        run: bash scripts/smoke.sh
+      - name: Статус
+        if: always()
+        run: |
+          echo "### ${{ matrix.target }} · $APP_IMAGE · ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$DB_PASSWORD" ]]; then
+            docker compose ps
+            docker compose down -v
+          fi
+
+  release:
+    needs: [build, deploy]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v7
+        with:
+          name: api
+      - name: Список изменений
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          previous=$(git describe --tags --match 'v[0-9]*' --abbrev=0 HEAD^ 2>/dev/null || true)
+          range=HEAD
+          if [[ -n "$previous" ]]; then range="$previous..HEAD"; fi
+          git log --no-merges --format='- %s (%h)' "$range" > notes.md
+          gh release create "$GITHUB_REF_NAME" api.tar.gz SHA256SUMS --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md
+
+  notify:
+    needs: [build, checks, deploy, release]
+    if: always() && github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || github.ref_type == 'tag') && needs.build.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Уведомление на почту через ntfy
+        env:
+          TOPIC: ${{ secrets.NTFY_TOPIC }}
+          TOKEN: ${{ secrets.NTFY_TOKEN }}
+        run: |
+          if [[ -z "$TOPIC" || -z "$TOKEN" ]]; then
+            echo 'Нужны NTFY_TOPIC и NTFY_TOKEN'
+            exit 1
+          fi
+          [[ "$TOPIC" =~ ^[a-zA-Z0-9_-]{1,64}$ ]]
+          message="**TimescaleWebApi** · $GITHUB_REF_NAME
+
+          Сборка: ${{ needs.build.result }} · Проверки: ${{ needs.checks.result }} · Деплой: ${{ needs.deploy.result }} · Релиз: ${{ needs.release.result }}
+
+          [Запуск $GITHUB_RUN_NUMBER]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          curl -fsS --max-time 20 -o /dev/null \
+            -H "Authorization: Bearer $TOKEN" \
+            -H 'Email: yes' -H 'Markdown: yes' \
+            -H "Title: TimescaleWebApi CI #$GITHUB_RUN_NUMBER" \
+            --data-binary "$message" "https://ntfy.sh/$TOPIC"

@@ -1,0 +1,14 @@
+bin/
+obj/
+.vs/
+.idea/
+*.user
+*.suo
+.env*
+node_modules/
+.docusaurus/
+site/build/
+out/
+TestResults/
+*.sarif
+*.trx

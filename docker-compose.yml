@@ -1,0 +1,45 @@
+services:
+  db:
+    image: postgres:latest
+    hostname: database_host
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: timescale_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+    expose:
+      - "5432"
+    volumes:
+      - dbdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "timescale_db"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks:
+      lab:
+        aliases:
+          - database_host
+
+  app:
+    image: ${APP_IMAGE:-timescale-api:local}
+    build: .
+    restart: unless-stopped
+    environment:
+      ConnectionStrings__Default: "Host=database_host;Port=5432;Database=timescale_db;Username=postgres;Password=${DB_PASSWORD:?Set DB_PASSWORD}"
+      Database__MigrateOnStartup: "true"
+      HttpsRedirection__Enabled: "false"
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - lab
+
+networks:
+  lab:
+    driver: bridge
+
+volumes:
+  dbdata:
