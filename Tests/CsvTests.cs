@@ -23,6 +23,13 @@ public class CsvTests
     }
 
     [Fact]
+    public async Task RejectsEmptyFile()
+    {
+        var error = await Assert.ThrowsAsync<CsvValidationException>(() => Read(""));
+        Assert.Equal(0, error.LineNumber);
+    }
+
+    [Fact]
     public void MedianUsesSortedValues()
     {
         Assert.Equal(7, CsvImportService.CalculateMedianInPlace([9, 2, 7]));
